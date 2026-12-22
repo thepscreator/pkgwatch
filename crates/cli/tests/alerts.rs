@@ -362,6 +362,10 @@ fake_dialog() {
 #[cfg(target_os = "macos")]
 #[test]
 fn vite_exposure_is_grouped_saved_and_reopens_on_change() {
+    // A runner may have no visible listeners. Keep one unrelated socket open
+    // so the native snapshot can distinguish lockfile evidence from an
+    // unavailable socket table without relying on other services.
+    let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let e = Fixture {
         tmp: tempfile::tempdir_in("/private/tmp").unwrap(),
     };
