@@ -6,8 +6,8 @@ Local-first vulnerability and malware scanner for **npm, pnpm, uv and pip** inst
 roots, uv tools, pipx, pyenv, conda and user site-packages. It checks them against OSV, CISA KEV and EPSS, then
 sorts findings into four tiers, so a malicious package never gets lost in a list of moderate CVEs.
 
-> **Status: Phase 1 (read-only).** `pkgw` scans and reports. It does not change anything yet.
-> Remediation (cooldown-aware upgrades with journaled rollback) and the TUI come in Phase 2.
+The CLI and terminal UI support reviewed package upgrades with snapshots and rollback. Node.js runtime
+checks are advisory only. You decide when to install Node.
 
 ## What it guarantees
 
@@ -51,6 +51,128 @@ pkgw schedule uninstall         # remove only files pkgw wrote
 pkgw plan --pending             # proposals staged by scheduled runs, with "refresh needed" flags
 pkgw plan --refresh <id>        # re-plan a proposal now: a fresh plan and fingerprint to review
 ```
+
+### Grouped package and Node.js alerts
+
+```sh
+pkgw scan                       # scan projects and global installs
+pkgw runtimes                   # refresh Node.js data and check local installations
+pkgw alerts                     # preview groups from the latest scan and cached Node data
+pkgw alerts --exposure          # check Vite listeners now on macOS using saved findings
+pkgw alerts --json              # the same preview in JSON
+pkgw alerts --id 12             # all locations and fixes for saved alert 12
+```
+
+Previewing alerts works offline and leaves notification history unchanged. Package results reflect
+the scope of the most recent scan. Repeated copies of one advisory count once in the title. Each
+bullet counts distinct affected projects, virtual environments or global environments.
+
+#### Enable macOS dialogs
+
+```sh
+pkgw schedule print --alerts    # preview the LaunchAgent
+pkgw schedule install --alerts  # write the agent and print activation commands
+pkgw schedule status --alerts   # inspect the file and most recent check
+pkgw schedule uninstall --alerts
+```
+
+Run the printed activation commands in order. If you installed the earlier Node-only agent, repeat
+the install and activation steps. The label stays `pkgwatch.node-alerts` so the upgraded agent
+replaces its predecessor. The daily proposal monitor remains independent.
+
+The alert agent runs at login or activation and every six hours by default. It performs an online scan of the
+home directory and global installs with the same OSV privacy filters as `pkgw scan`. It also
+refreshes Node.js data and updates KEV and EPSS when due. Alerts cover npm, pnpm, pip, uv and
+Node.js. The agent never installs updates or stages proposals.
+
+| Finding | When you see it |
+|---|---|
+| Known malware | A separate dialog per advisory at the next check |
+| Known exploitation | A priority group at the next check |
+| Critical and high severity, or elevated EPSS | Separate critical and high-priority groups at the next check |
+| Other findings, including unknown severity | One digest on the first check with new items, then at most once per 24 hours |
+
+**Fix now** opens a second dialog. For eligible packages, **Review plan** opens a new
+Terminal window and runs `pkgw plan --alert <id>` using the same private state directory.
+macOS may ask for permission to control Terminal. The planner checks registry metadata
+and matches packages by environment, advisory and version in the latest scan. The usual
+tier and safety gates apply. Only a separate `apply --confirm` can install a reviewed plan.
+For Codex and VS Code findings, the dialog offers to open the owning apps for official updates.
+Node.js and malware alerts show manual guidance. Opening an app or plan schedules a reminder.
+**View details** shows the first five affected locations and a command for the full saved report.
+**Remind me later** defers the group until the next scheduled check. **Done** dismisses it.
+The summary closes after 90 seconds and details after three minutes. Timeouts count as Done.
+The Fix now dialog defaults to a reminder on timeout. A failed dialog retries on a later check. Only new or changed findings appear again, including
+a new affected installation, priority escalation or newly available fix. Empty digests stay silent.
+
+#### Runtime exposure on macOS (Phase 4C)
+
+For [Vite CVE-2026-140097](https://github.com/advisories/GHSA-p4f5-76q4-ffq7), the alert job
+and `pkgw alerts --exposure` match the latest package findings against a local snapshot of
+visible processes and listening TCP sockets. Run `pkgw scan` first if your dependencies changed.
+The six-hour job can miss short-lived servers. Saved dialogs reflect the time of the check.
+Use `pkgw alerts --exposure --json` for per-location evidence, including listener addresses,
+the check time in Unix milliseconds, vendor, literal configuration hints and whether a direct
+Vite installation matches the recorded version.
+
+- A Vite CLI process must match the project directory or local module path and own a listener.
+  A non-loopback binding takes precedence over loopback. This shows a possible network path.
+  Firewalls, forwarding, tunnels, and actual reachability are outside this check.
+- A wildcard setting is a static hint from common literal `server.host` or `vite --host` forms.
+  Configuration is never executed. Conditional settings, wrappers, other runtimes, containers,
+  hidden processes and bundled or hoisted packages can escape detection. Lockfile-only means
+  no direct module tree or matching listener was observed at that location.
+- Missing evidence can yield unknown, including on unsupported platforms. A quiet result is
+  limited to the recorded findings and visible processes. Existing advisory tiers are preserved.
+  New exposure states and new listener sessions can reopen an acknowledged alert.
+- Keep development servers on loopback and upgrade affected projects. For Codex templates
+  and VS Code extensions, use vendor updates and patch generated copies before launching.
+  The check never opens connections, starts programs, changes dependencies or stops processes.
+
+
+The fix count requires a verified fix for every displayed copy of an advisory. Package fixes use
+OSV's fixed version after checking it for other advisories. Review release cooldowns and provenance
+with `pkgw plan` before applying. For Homebrew Node, availability uses the installed formula.
+Other Node managers use the upstream release list. Older copies with a newer fixed version installed
+under the same manager and major line remain in the runtime report and skip dialogs.
+
+#### Node.js checks
+
+`pkgw sync-db --runtime-only` refreshes the runtime feeds. `pkgw runtimes --offline` reads the cache.
+`scan` checks cached runtime data unless `--no-globals` is set. Runtime findings count toward
+`--fail-tier` as direct dependencies. Missing, failed or over-seven-day-old data and unreadable or
+prerelease versions produce a warning in `scan` and exit 4 in `runtimes`. Runtime findings never
+enter package remediation plans. The daily package monitor skips runtime downloads.
+
+#### Optional macOS menu
+
+On macOS 13 or newer, install the current alerts CLI in
+`~/Library/Application Support/pkgwatch/bin/pkgw` and enable scheduled alerts as above.
+With the Swift toolchain installed, run `sh packaging/macos/build.sh` and then
+`sh packaging/macos/install.sh` once. This adds a shield at login. **Scan now**
+runs a package scan and checks for Node.js releases. The menu also checks cached
+runtime data at launch and every 15 minutes. Use **Settings** to disable release reminders.
+
+Choose **Pause automatic scans** under **Scan now** to stop the scheduled scanner
+and daily digests across logins. **Resume automatic scans** starts a check immediately
+and restores checks at login and at the selected interval. Manual scans and Node.js reminders
+remain available while paused.
+
+Use **Scan frequency** to choose **Every 6 hours**, **Daily** (24 hours) or
+**Weekly** (168 hours). Changing the interval while paused saves it for the next
+resume. Changing it while active restarts the scanner after confirmation and runs
+an immediate check. Digests are evaluated on scan runs, so weekly scans can delay alerts.
+
+The menu offers newer same-major releases of Homebrew's unversioned `node` formula
+when Node.js and Homebrew agree. **Remind me later** defers the offer for six hours.
+**Skip this version** silences that offer. You can always check manually from the shield.
+Only **Update now** starts a foreground upgrade. It rechecks the release, linked version
+and pin, runs `brew upgrade --formula node`, then checks the installed version.
+Homebrew may update dependencies. nvm installations are left alone.
+
+To remove the menu, run `launchctl bootout "gui/$(id -u)/org.pkgwatch.menu"` and move
+`~/Applications/Pkgwatch Menu.app` and `~/Library/LaunchAgents/org.pkgwatch.menu.plist`
+to Trash. The scheduled scanner runs separately.
 
 ### Scheduled monitoring
 
@@ -100,10 +222,14 @@ writes the files somewhere else. An existing file that pkgw didn't write is neve
 ### Data and privacy
 
 State lives in your platform state directory (`$XDG_STATE_HOME/pkgwatch`, `~/Library/Application Support/pkgwatch`,
-`%LOCALAPPDATA%\pkgwatch`), or `PKGW_STATE_DIR`. The directory is mode 0700 and the database 0600. The only
-network endpoints are `api.osv.dev`, the OSV bulk export (`storage.googleapis.com/osv-vulnerabilities`, used by
+`%LOCALAPPDATA%\pkgwatch`), or `PKGW_STATE_DIR`. The directory is mode 0700 and the database 0600. Package scans and advisory sync use `api.osv.dev`, the OSV bulk export (`storage.googleapis.com/osv-vulnerabilities`, used by
 `sync-db`), the CISA KEV feed and the EPSS feed. Each can be overridden with `PKGW_OSV_URL`, `PKGW_OSV_DATA_URL`,
 `PKGW_KEV_URL` and `PKGW_EPSS_URL`.
+
+Runtime refreshes query the Node.js security working group index on raw.githubusercontent.com,
+the latest 120 days of Node.js keyword results on services.nvd.nist.gov, nodejs.org releases and
+formulae.brew.sh. Requests are independent of installed versions. Online package planning can
+also contact npm and PyPI for registry metadata.
 
 The offline OSV database is the full npm and PyPI export (roughly 220 MB and 40 MB of zip downloads on the
 first sync; later syncs fetch only changed records). An ecosystem that was never synced stays `UNSCANNED` in

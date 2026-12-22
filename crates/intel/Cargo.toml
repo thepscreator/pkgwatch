@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
 pkgw-model = { workspace = true }
 pkgw-versions = { workspace = true }
 pkgw-store = { workspace = true }

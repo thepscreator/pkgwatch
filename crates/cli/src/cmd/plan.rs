@@ -403,13 +403,26 @@ pub(crate) fn build(
     store_it: bool,
     mode: RegistryMode,
 ) -> Result<Built> {
+    build_selected(max_tier, only_envs, store_it, mode, None)
+}
+
+fn build_selected(
+    max_tier: Tier,
+    only_envs: Option<&std::collections::BTreeSet<String>>,
+    store_it: bool,
+    mode: RegistryMode,
+    alert: Option<i64>,
+) -> Result<Built> {
     let state = paths::state_dir()?;
     let store = Store::open(&state).context("opening state")?;
     let Some(scan) = store.latest_finished_scan()? else {
         anyhow::bail!("no completed scan yet — run `pkgw scan` first");
     };
-    let findings = store.load_findings(scan.id, None)?;
-    let envs = store.load_environments(scan.id)?;
+    let mut findings = store.load_findings(scan.id, None)?;
+    let mut envs = store.load_environments(scan.id)?;
+    if let Some(id) = alert {
+        super::alerts::restrict(&store, id, &mut findings, &mut envs)?;
+    }
     let mut warnings = Vec::new();
     super::feed_warnings(&store, &mut warnings)?;
     let ctx = Ctx::with_mode(store, mode);
@@ -486,7 +499,7 @@ pub fn run(a: &PlanArgs, out: &Out) -> Result<u8> {
     let built = match a.refresh {
         // A human re-plans a staged proposal now: same environments and tier, fresh fingerprint.
         Some(id) => super::proposals::refresh(id, mode, pkgw_remediate::ACTOR_CLI)?,
-        None => build(max_tier, None, true, mode)?,
+        None => build_selected(max_tier, None, true, mode, a.alert)?,
     };
     let tier_filter = match a.refresh {
         Some(_) => built.plan_tier.number(),
@@ -552,7 +565,14 @@ pub fn run(a: &PlanArgs, out: &Out) -> Result<u8> {
                 "Refreshed proposal #{id}: re-planned now with a fresh fingerprint."
             ));
         }
-        print_human(out, &plan, executable, &warnings, &ctx);
+        let mut program = String::from("pkgw");
+        if cfg!(target_os = "macos") && a.alert.is_some() {
+            program = safe(&super::schedule::shq(
+                super::schedule::Platform::Launchd,
+                &std::env::current_exe()?,
+            ));
+        }
+        print_human(out, &plan, executable, &warnings, &ctx, &program);
     }
     Ok(exit::OK)
 }
@@ -679,7 +699,14 @@ pub(crate) fn step_text(s: &LadderStep) -> String {
     }
 }
 
-fn print_human(out: &Out, plan: &PlanDoc, executable: bool, warnings: &[String], ctx: &Ctx) {
+fn print_human(
+    out: &Out,
+    plan: &PlanDoc,
+    executable: bool,
+    warnings: &[String],
+    ctx: &Ctx,
+    program: &str,
+) {
     for w in warnings {
         out.warn(w);
     }
@@ -737,7 +764,7 @@ fn print_human(out: &Out, plan: &PlanDoc, executable: bool, warnings: &[String],
     }
     if executable {
         out.line(&format!(
-            "\nFingerprint: {}\nReview, then run: pkgw apply --confirm {}   (valid {} minutes)",
+            "\nFingerprint: {}\nReview, then run: {program} apply --confirm {}   (valid {} minutes)",
             plan.fingerprint.as_hex(),
             &plan.fingerprint.as_hex()[..16],
             PLAN_TTL_MINUTES

@@ -146,3 +146,18 @@ fn catches_level2_outside_policy() {
         "{out}"
     );
 }
+
+#[test]
+fn catches_runtime_alerts_reaching_remediation() {
+    let t = tree();
+    append(
+        t.path(),
+        "crates/cli/src/cmd/runtimes.rs",
+        "
+use pkgw_remediate::runner;
+",
+    );
+    let (code, out) = check(t.path());
+    assert_ne!(code, 0);
+    assert!(out.contains("runtime alerts reach beyond"), "{out}");
+}

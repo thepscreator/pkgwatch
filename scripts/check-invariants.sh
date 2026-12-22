@@ -96,4 +96,11 @@ n=$(grep -c 'L2ScopedAuto { .. } => return Err(GrantDenied::Level2Disabled)' cra
 hits=$(grep -nE 'pub (level|permission[a-z_]*|auto[a-z_]*): ' crates/cli/src/main.rs || true)
 [ -n "$hits" ] && report "a CLI flag could select a permission level / auto-apply" "$hits"
 
+# 10. Node runtime checks cannot create a client, apply changes or start a process.
+hits=$(grep -nE 'Http::new|NetCapability|grant_for_online_run|pkgw_remediate|pkgw_snapshot|issue_grant|apply::|runner::|proposals::' crates/intel/src/runtime.rs crates/cli/src/cmd/runtimes.rs crates/cli/src/cmd/alerts/*.rs || true)
+[ -n "$hits" ] && report "runtime alerts reach beyond read-only monitoring" "$hits"
+hits=$(grep -rn 'osascript' crates/*/src --include='*.rs' | grep -v '^crates/cli/src/cmd/schedule/units.rs:' || true)
+[ -n "$hits" ] && report "osascript outside scheduler definition" "$hits"
+grep -q 'sync::run(&sync_args, &cap, false)' crates/cli/src/cmd/schedule/run.rs || report "daily monitor must skip runtime downloads" "schedule/run.rs"
+
 exit $fail

@@ -11,7 +11,7 @@ fn migrates_fresh_db_and_reopens() {
     }
     let s = Store::open(&state).unwrap();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 6);
 }
 
 #[cfg(unix)]
@@ -165,4 +165,24 @@ fn proposals_supersede_per_env_set_and_are_capped() {
             .execute("UPDATE proposals SET status = 'applied'", [])
             .is_err()
     );
+}
+
+#[test]
+fn runtime_feeds_and_alerts_roundtrip() {
+    let mut s = Store::open_in_memory().unwrap();
+    assert_eq!(s.runtime_feed("node:nvd").unwrap(), None);
+    s.put_runtime_feed("node:nvd", "[1]").unwrap();
+    s.put_runtime_feed("node:nvd", "[2]").unwrap();
+    assert_eq!(s.runtime_feed("node:nvd").unwrap().as_deref(), Some("[2]"));
+    let sync = s.sync_state("node:nvd").unwrap().unwrap();
+    assert!(sync.last_success.is_some());
+
+    let (root, v, cve) = ("/opt/x", "26.15.0", "CVE-2026-143945");
+    assert_eq!(s.runtime_alert(root, v, cve).unwrap(), None);
+    s.record_runtime_alert(root, v, cve, false).unwrap();
+    assert_eq!(s.runtime_alert(root, v, cve).unwrap(), Some(false));
+    s.record_runtime_alert(root, v, cve, true).unwrap();
+    s.record_runtime_alert(root, v, cve, false).unwrap();
+    assert_eq!(s.runtime_alert(root, v, cve).unwrap(), Some(true));
+    assert_eq!(s.runtime_alert(root, "26.15.1", cve).unwrap(), None);
 }

@@ -41,13 +41,38 @@ pub fn run(a: &ScheduleArgs, out: &Out) -> Result<u8> {
         } => install(target, *every, *force, out),
         ScheduleCmd::Uninstall { target } => uninstall(target, out),
         ScheduleCmd::Status { target } => status(target, out),
-        ScheduleCmd::Print { platform, every } => print(*platform, *every, out),
+        ScheduleCmd::Print {
+            platform,
+            every,
+            alerts,
+        } => print(*platform, *every, *alerts, out),
+        ScheduleCmd::Notify {
+            state_dir,
+            cached,
+            done,
+            later,
+        } => {
+            if !state_dir.is_absolute() {
+                bail!("--state-dir must be absolute")
+            }
+            paths::set_state_dir_override(state_dir.clone());
+            if let Some(id) = done.or(*later) {
+                super::alerts::answer(id, later.is_some())
+            } else {
+                super::alerts::run(*cached, out)
+            }
+        }
+        ScheduleCmd::AlertRun { state_dir, ack } => {
+            paths::set_state_dir_override(state_dir.clone());
+            super::runtimes::alert_run(*ack, out)
+        }
         ScheduleCmd::Run { state_dir } => run::run(state_dir.as_deref(), out),
     }
 }
 
-fn platform_or_host(p: Option<Platform>) -> Result<Platform> {
+fn platform_or_host(p: Option<Platform>, alerts: bool) -> Result<Platform> {
     match p.or_else(Platform::host) {
+        Some(p) if alerts && p != Platform::Launchd => bail!("--alerts requires macOS launchd"),
         Some(p) => Ok(p),
         None => bail!("no supported scheduler on this OS; pass --platform launchd|systemd|windows"),
     }
@@ -121,7 +146,7 @@ fn target_dir(platform: Platform, t: &ScheduleTarget) -> Result<(PathBuf, bool)>
 }
 
 /// Shell-quote a path for a printed command (POSIX sh or Windows cmd).
-fn shq(platform: Platform, p: &Path) -> String {
+pub(super) fn shq(platform: Platform, p: &Path) -> String {
     let s = p.to_string_lossy();
     match platform {
         Platform::Windows => format!("\"{s}\""),
@@ -150,11 +175,11 @@ fn uid_of(p: &Path) -> String {
 // `daemon-reload` after creating or changing unit files.
 // schtasks (https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/schtasks-create,
 // .../schtasks-delete): `schtasks /create /tn <name> /xml <file>`, `schtasks /delete /tn <name> /f`.
-fn activate_cmds(platform: Platform, dir: &Path, uid: &str) -> Vec<String> {
+fn activate_cmds(platform: Platform, dir: &Path, uid: &str, alerts: bool) -> Vec<String> {
     match platform {
         Platform::Launchd => vec![format!(
             "launchctl bootstrap gui/{uid} {}",
-            shq(platform, &dir.join(platform.file_names()[0]))
+            shq(platform, &dir.join(units::names(platform, alerts)[0]))
         )],
         Platform::Systemd => vec![
             "systemctl --user daemon-reload".into(),
@@ -163,16 +188,20 @@ fn activate_cmds(platform: Platform, dir: &Path, uid: &str) -> Vec<String> {
         Platform::Windows => vec![format!(
             "schtasks /Create /TN {} /XML {}",
             units::TASK_NAME,
-            shq(platform, &dir.join(platform.file_names()[0]))
+            shq(platform, &dir.join(units::names(platform, alerts)[0]))
         )],
     }
 }
 
-fn deactivate_cmds(platform: Platform, uid: &str) -> Vec<String> {
+fn deactivate_cmds(platform: Platform, uid: &str, alerts: bool) -> Vec<String> {
     match platform {
         Platform::Launchd => vec![format!(
             "launchctl bootout gui/{uid}/{}",
-            units::LAUNCHD_LABEL
+            if alerts {
+                units::ALERT_LABEL
+            } else {
+                units::LAUNCHD_LABEL
+            }
         )],
         Platform::Systemd => vec![
             format!("systemctl --user stop {}.timer", units::UNIT_BASE),
@@ -270,13 +299,36 @@ struct InstallData {
     activate: Vec<String>,
 }
 
+fn definition(
+    platform: Platform,
+    every: u32,
+    alerts: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(Spec, Generated)> {
+    let every = if alerts {
+        6
+    } else {
+        clamp_every(every, warnings)
+    };
+    let mut spec = build_spec(platform, every)?;
+    if alerts {
+        spec.offset_min = 0;
+    }
+    let g = if alerts {
+        units::alerts(&spec)
+    } else {
+        units::generate(platform, &spec)?
+    };
+    Ok((spec, g))
+}
+
 fn install(t: &ScheduleTarget, every: u32, force: bool, out: &Out) -> Result<u8> {
-    let platform = platform_or_host(t.platform)?;
+    let alerts = t.alerts;
+    let platform = platform_or_host(t.platform, t.alerts)?;
     let mut warnings = Vec::new();
-    let every = clamp_every(every, &mut warnings);
+    let (spec, g) = definition(platform, every, alerts, &mut warnings)?;
+    let every = spec.every_hours;
     let (dir, default_loc) = target_dir(platform, t)?;
-    let spec = build_spec(platform, every)?;
-    let g: Generated = units::generate(platform, &spec)?;
 
     // Check every target before writing anything.
     let mut replaced = Vec::new();
@@ -327,12 +379,19 @@ fn install(t: &ScheduleTarget, every: u32, force: bool, out: &Out) -> Result<u8>
         warnings.push(WINDOWS_UNTESTED.into());
     }
     let uid = uid_of(&dir.join(g.files[0].name));
-    let mut activate = activate_cmds(platform, &dir, &uid);
+    let mut activate = activate_cmds(platform, &dir, &uid, alerts);
     if platform == Platform::Launchd && !replaced.is_empty() {
         // An already-loaded job must be booted out before it can be bootstrapped again.
         activate.insert(
             0,
-            format!("launchctl bootout gui/{uid}/{}", units::LAUNCHD_LABEL),
+            format!(
+                "launchctl bootout gui/{uid}/{}",
+                if alerts {
+                    units::ALERT_LABEL
+                } else {
+                    units::LAUNCHD_LABEL
+                }
+            ),
         );
     }
     let data = InstallData {
@@ -364,10 +423,14 @@ fn install(t: &ScheduleTarget, every: u32, force: bool, out: &Out) -> Result<u8>
         for f in &data.files {
             out.line(&format!("wrote {}", f.display_path));
         }
-        out.line(&format!(
-            "Schedule: {} — Level 0 monitor (sync-db, a read-only scan, then a proposal staged for your review; nothing is ever applied unattended).",
-            safe(&data.cadence)
-        ));
+        if alerts {
+            out.line("Package and Node.js alerts run at load and every 6 hours. Online scans cover your home directory and global installs.");
+        } else {
+            out.line(&format!(
+                "Schedule: {} — Level 0 monitor (sync-db, a read-only scan, then a proposal staged for your review; nothing is ever applied unattended).",
+                safe(&data.cadence)
+            ));
+        }
         out.line("pkgw does not run the OS scheduler. To activate, run:");
         for c in &data.activate {
             out.line(&format!("  {}", safe(c)));
@@ -390,7 +453,7 @@ struct UninstallData {
 }
 
 fn uninstall(t: &ScheduleTarget, out: &Out) -> Result<u8> {
-    let platform = platform_or_host(t.platform)?;
+    let platform = platform_or_host(t.platform, t.alerts)?;
     let (dir, _) = target_dir(platform, t)?;
     let mut warnings = Vec::new();
     if let Ok(m) = fs::symlink_metadata(&dir)
@@ -401,10 +464,10 @@ fn uninstall(t: &ScheduleTarget, out: &Out) -> Result<u8> {
             safe_path(&dir)
         );
     }
-    let first = dir.join(platform.file_names()[0]);
+    let first = dir.join(units::names(platform, t.alerts)[0]);
     let uid = uid_of(&first);
     let (mut removed, mut kept) = (Vec::new(), Vec::new());
-    for name in platform.file_names() {
+    for name in units::names(platform, t.alerts) {
         let p = dir.join(name);
         match inspect(&p)? {
             Existing::Absent => {}
@@ -454,7 +517,7 @@ fn uninstall(t: &ScheduleTarget, out: &Out) -> Result<u8> {
         removed,
         kept,
         removed_enable_link,
-        deactivate: deactivate_cmds(platform, &uid),
+        deactivate: deactivate_cmds(platform, &uid, t.alerts),
     };
     let code = if data.kept.is_empty() {
         exit::OK
@@ -518,11 +581,11 @@ struct StatusData {
 }
 
 fn status(t: &ScheduleTarget, out: &Out) -> Result<u8> {
-    let platform = platform_or_host(t.platform)?;
+    let platform = platform_or_host(t.platform, t.alerts)?;
     let (dir, _) = target_dir(platform, t)?;
     let mut warnings = Vec::new();
     let mut files = Vec::new();
-    for name in platform.file_names() {
+    for name in units::names(platform, t.alerts) {
         let p = dir.join(name);
         let (present, symlink, text) = match inspect(&p)? {
             Existing::Absent => (false, false, None),
@@ -544,7 +607,14 @@ fn status(t: &ScheduleTarget, out: &Out) -> Result<u8> {
     }
     let installed = files.iter().all(|f| f.managed);
     let store = Store::open(&paths::state_dir()?).context("opening state")?;
-    let last_run = match store.last_audit("schedule", EV_RUN)? {
+    let last_run = match store.last_audit(
+        "schedule",
+        if t.alerts {
+            "runtime_alert_run"
+        } else {
+            EV_RUN
+        },
+    )? {
         Some(r) => Some(LastRun {
             at: pkgw_store::ms_to_time(r.at),
             audit_seq: r.seq,
@@ -564,7 +634,11 @@ fn status(t: &ScheduleTarget, out: &Out) -> Result<u8> {
         files,
         scheduler_queried: false,
         last_run,
-        pending_proposals: store.proposals(Some("pending"))?.len(),
+        pending_proposals: if t.alerts {
+            0
+        } else {
+            store.proposals(Some("pending"))?.len()
+        },
     };
     if out.json {
         out.emit_json("schedule-status", &data, &warnings)?;
@@ -620,12 +694,11 @@ struct PrintData {
     files: Vec<units::GenFile>,
 }
 
-fn print(platform: Option<Platform>, every: u32, out: &Out) -> Result<u8> {
-    let platform = platform_or_host(platform)?;
+fn print(platform: Option<Platform>, every: u32, alerts: bool, out: &Out) -> Result<u8> {
+    let platform = platform_or_host(platform, alerts)?;
     let mut warnings = Vec::new();
-    let every = clamp_every(every, &mut warnings);
-    let spec = build_spec(platform, every)?;
-    let g = units::generate(platform, &spec)?;
+    let (spec, g) = definition(platform, every, alerts, &mut warnings)?;
+    let every = spec.every_hours;
     if !platform.tested_on_real_os() {
         warnings.push(WINDOWS_UNTESTED.into());
     }

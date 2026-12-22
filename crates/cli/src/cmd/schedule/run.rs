@@ -144,12 +144,13 @@ pub fn run(state_dir: Option<&Path>, out: &Out) -> Result<u8> {
     // process prints one summary (to the scheduler's log) and the details live in the store.
     let cap = Out::capture();
     let sync_args = SyncArgs {
+        runtime_only: false,
         kev_only: false,
         epss_only: false,
         osv_only: false,
         osv_full: false,
     };
-    let sync = step(super::super::sync::run(&sync_args, &cap), &cap);
+    let sync = step(super::super::sync::run(&sync_args, &cap, false), &cap);
     let scan_args = ScanArgs {
         roots: vec![],
         offline: false,

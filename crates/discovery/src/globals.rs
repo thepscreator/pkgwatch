@@ -157,12 +157,12 @@ fn nvm_windows_dir(ctx: &HostContext) -> PathBuf {
         .unwrap_or_else(|| ctx.appdata().join("nvm"))
 }
 
-struct NodeInstall {
-    source: RuntimeSource,
-    version: Option<String>,
-    root: PathBuf,
-    node_modules: PathBuf,
-    bin: PathBuf,
+pub(crate) struct NodeInstall {
+    pub(crate) source: RuntimeSource,
+    pub(crate) version: Option<String>,
+    pub(crate) root: PathBuf,
+    pub(crate) node_modules: PathBuf,
+    pub(crate) bin: PathBuf,
 }
 
 fn versions_under(ctx: &HostContext, dir: &Path, out: &mut Collector) -> Vec<(String, PathBuf)> {
@@ -179,7 +179,7 @@ fn versions_under(ctx: &HostContext, dir: &Path, out: &mut Collector) -> Vec<(St
     }
 }
 
-fn node_installs(ctx: &HostContext, out: &mut Collector) -> Vec<NodeInstall> {
+pub(crate) fn node_installs(ctx: &HostContext, out: &mut Collector) -> Vec<NodeInstall> {
     let win = ctx.os == Os::Windows;
     let layout = |root: &Path| -> (PathBuf, PathBuf) {
         if win {

@@ -1,3 +1,4 @@
+mod alerts;
 mod apply;
 mod doctor;
 mod findings;
@@ -6,6 +7,7 @@ mod proposals;
 mod regfetch;
 mod remctx;
 mod render;
+mod runtimes;
 mod scan;
 pub mod schedule;
 mod sync;
@@ -18,9 +20,26 @@ use crate::{Cli, Command};
 
 pub fn run(cli: &Cli, out: &Out) -> Result<u8> {
     match &cli.cmd {
+        Command::Runtimes { offline } => runtimes::run(*offline, out),
         Command::Scan(a) => scan::run(a, out),
+        Command::Alerts {
+            recent,
+            exposure,
+            id,
+            summary,
+            dialog,
+            fix_options,
+        } => {
+            if *recent {
+                alerts::recent(out)
+            } else if *fix_options {
+                alerts::fix_options(id.expect("requires --id"), out)
+            } else {
+                alerts::show(*id, *summary, *dialog, *exposure, out)
+            }
+        }
         Command::Findings(a) => findings::run(a, out),
-        Command::SyncDb(a) => sync::run(a, out),
+        Command::SyncDb(a) => sync::run(a, out, true),
         Command::Doctor => doctor::run(out),
         Command::Plan(a) => plan::run(a, out),
         Command::Apply(a) => apply::run_apply(a, out),

@@ -44,10 +44,33 @@ pub struct Cli {
 pub enum Command {
     /// Discover installed packages and lockfiles and assess them (read-only).
     Scan(ScanArgs),
+    /// Preview grouped findings from the last package scan and cached Node data.
+    Alerts {
+        /// List the most recent saved notification IDs and titles.
+        #[arg(long,conflicts_with_all=["id","exposure"])]
+        recent: bool,
+        /// Show live Vite exposure for matching findings from the last scan (macOS).
+        #[arg(long, conflicts_with = "id")]
+        exposure: bool,
+        /// Show a saved alert with all affected locations and fixes.
+        #[arg(long)]
+        id: Option<i64>,
+        #[arg(long, hide = true, requires = "id", conflicts_with = "dialog")]
+        summary: bool,
+        #[arg(long, hide = true, requires = "id")]
+        dialog: bool,
+        #[arg(long, hide = true, requires = "id", conflicts_with_all = ["dialog", "summary"])]
+        fix_options: bool,
+    },
     /// Show findings from the most recent scan.
     Findings(FindingsArgs),
-    /// Update the local KEV/EPSS caches and the offline OSV database for npm and PyPI (network).
+    /// Refresh KEV, EPSS, offline OSV and Node.js feeds (network).
     SyncDb(SyncArgs),
+    /// Check installed Node.js runtimes, refreshing public feeds unless offline.
+    Runtimes {
+        #[arg(long)]
+        offline: bool,
+    },
     /// Read-only health check: state, feeds, detected managers, safety settings.
     Doctor,
     /// Compute exact remediation commands/edits and a fingerprint (modifies nothing).
@@ -71,6 +94,9 @@ pub struct ScheduleArgs {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct ScheduleTarget {
+    /// Manage the separate macOS package and Node.js alerts LaunchAgent.
+    #[arg(long)]
+    pub alerts: bool,
     /// Scheduler format. Default: this host's (launchd on macOS, systemd on Linux, windows).
     #[arg(long, value_enum)]
     pub platform: Option<cmd::schedule::Platform>,
@@ -86,7 +112,7 @@ pub enum ScheduleCmd {
         #[command(flatten)]
         target: ScheduleTarget,
         /// Run every N hours (clamped to 1..=168). A random start offset is added.
-        #[arg(long, value_name = "HOURS", default_value_t = cmd::schedule::DEFAULT_EVERY_H)]
+        #[arg(long, conflicts_with="alerts", value_name = "HOURS", default_value_t = cmd::schedule::DEFAULT_EVERY_H)]
         every: u32,
         /// Overwrite files that exist but were not written by pkgw (never a symlink).
         #[arg(long)]
@@ -102,13 +128,34 @@ pub enum ScheduleCmd {
         #[command(flatten)]
         target: ScheduleTarget,
     },
+    #[command(hide = true)]
+    Notify {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long,conflicts_with_all=["done","later"])]
+        cached: bool,
+        #[arg(long, conflicts_with = "later")]
+        done: Option<i64>,
+        #[arg(long)]
+        later: Option<i64>,
+    },
+    #[command(hide = true)]
+    AlertRun {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        ack: bool,
+    },
     /// Print the generated scheduler file(s) to stdout without touching disk.
     Print {
+        /// Show the macOS package and Node.js alert agent.
+        #[arg(long)]
+        alerts: bool,
         /// Scheduler format. Default: this host's.
         #[arg(long, value_enum)]
         platform: Option<cmd::schedule::Platform>,
         /// Run every N hours (clamped to 1..=168).
-        #[arg(long, value_name = "HOURS", default_value_t = cmd::schedule::DEFAULT_EVERY_H)]
+        #[arg(long, conflicts_with="alerts", value_name = "HOURS", default_value_t = cmd::schedule::DEFAULT_EVERY_H)]
         every: u32,
     },
     /// The scheduled job itself: sync-db, then a read-only online scan; records the result.
@@ -138,6 +185,9 @@ pub struct TuiArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct PlanArgs {
+    /// Review only packages from a saved alert still present in the latest scan.
+    #[arg(long, conflicts_with_all = ["refresh", "pending"])]
+    pub alert: Option<i64>,
     /// Plan findings at this tier or more urgent (0..2). Tier 0 is always reported as blocked.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=2))]
     pub tier: u8,
@@ -204,6 +254,9 @@ pub struct FindingsArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct SyncArgs {
+    /// Only refresh Node.js advisory, release and Homebrew data.
+    #[arg(long, conflicts_with_all=["kev_only","epss_only","osv_only","osv_full"])]
+    pub runtime_only: bool,
     /// Only refresh KEV.
     #[arg(long, conflicts_with_all = ["epss_only", "osv_only"])]
     pub kev_only: bool,

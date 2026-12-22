@@ -677,6 +677,109 @@ pub fn argv(spec: &Spec) -> Vec<String> {
     ]
 }
 
+pub const ALERT_LABEL: &str = "pkgwatch.node-alerts";
+pub fn names(p: Platform, alerts: bool) -> &'static [&'static str] {
+    if alerts {
+        &["pkgwatch.node-alerts.plist"]
+    } else {
+        p.file_names()
+    }
+}
+
+// Paths are positional arguments. Neither a path nor any feed text becomes shell
+// or AppleScript source. A failed send leaves the alert pending for the next run.
+pub fn alerts(spec: &Spec) -> Generated {
+    let script = r#"export PKGW_STATE_DIR="$2"
+messages=$("$1" schedule notify --state-dir "$2")
+status=$?
+case "$status" in 0|4) ;; *) exit "$status" ;; esac
+if [ -n "$messages" ]; then
+  printf '%s\n' "$messages" | while IFS="$(printf '\t')" read -r id title; do
+    body=$("$1" alerts --id "$id" --summary) || exit 2
+    choice=$(/usr/bin/osascript -e 'on run argv' -e 'set answer to display dialog (item 2 of argv) with title (item 1 of argv) buttons {"Remind me later", "View details", "Fix now"} default button "View details" giving up after 90' -e 'if gave up of answer then return "Done"' -e 'return button returned of answer' -e 'end run' "$title" "$body" </dev/null) || exit 2
+    case "$choice" in
+      "View details")
+        details=$("$1" alerts --id "$id" --dialog) || exit 2
+        choice=$(/usr/bin/osascript -e 'on run argv' -e 'set answer to display dialog (item 2 of argv) with title (item 1 of argv) buttons {"Remind me later", "Done", "Fix now"} default button "Done" giving up after 180' -e 'if gave up of answer then return "Done"' -e 'return button returned of answer' -e 'end run' "$title" "$details" </dev/null) || exit 2
+        ;;
+    esac
+    if [ "$choice" = "Fix now" ]; then
+      case "$id" in ""|*[!0-9]*) exit 2 ;; esac
+      options=$("$1" alerts --id "$id" --fix-options) || exit 2
+      choice=$(/usr/bin/osascript -e 'on run argv
+        set route to paragraph 1 of (item 1 of argv)
+        set info to text ((length of route) + 2) thru -1 of (item 1 of argv)
+        set actions to {"Remind me later", "Done"}
+        if route is "plan" then set actions to {"Remind me later", "Review plan"}
+        if route is "both" then set actions to {"Remind me later", "Open ChatGPT", "Open VS Code"}
+        if route is "code" then set actions to {"Remind me later", "Open VS Code"}
+        if route is "codex" then set actions to {"Remind me later", "Open ChatGPT"}
+        set answer to display dialog info with title "pkgwatch — Fix now" buttons actions default button "Remind me later" giving up after 180
+        if gave up of answer then return "Remind me later"
+        return button returned of answer
+      end run' "$options" </dev/null) || exit 2
+      case "$choice" in
+        "Open VS Code") /usr/bin/open -b com.microsoft.VSCode || exit 2; choice="Remind me later" ;;
+        "Open ChatGPT") /usr/bin/open -b com.openai.codex || exit 2; choice="Remind me later" ;;
+        "Review plan")
+          /usr/bin/osascript -e 'on run argv
+            set reviewCommand to "export PKGW_STATE_DIR=" & quoted form of (item 2 of argv) & " && " & quoted form of (item 1 of argv) & " plan --alert " & quoted form of (item 3 of argv)
+            tell application "Terminal"
+              activate
+              do script reviewCommand
+            end tell
+          end run' "$1" "$2" "$id" </dev/null >/dev/null || exit 2
+          choice="Remind me later" ;;
+      esac
+    fi
+    case "$choice" in
+      "Remind me later") action=--later ;;
+      "Done") action=--done ;;
+      *) exit 2 ;;
+    esac
+    "$1" schedule notify --state-dir "$2" "$action" "$id" </dev/null || exit 2
+  done || exit 2
+fi
+exit "$status""#;
+    let args = [
+        "/bin/sh",
+        "-c",
+        script,
+        ALERT_LABEL,
+        &spec.exe,
+        &spec.state_dir,
+    ]
+    .iter()
+    .map(|s| format!("    <string>{}</string>", xml_escape(s)))
+    .collect::<Vec<_>>()
+    .join("\n");
+    let text = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- {MARKER} every=6h offset=0m -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{ALERT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+{args}
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>21600</integer>
+</dict>
+</plist>
+"#
+    );
+    Generated {
+        files: vec![GenFile {
+            name: names(Platform::Launchd, true)[0],
+            mode: 0o644,
+            bytes: text.as_bytes().to_vec(),
+            text,
+        }],
+        cadence: "at load and every 6 hours".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

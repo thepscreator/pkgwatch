@@ -634,3 +634,47 @@ async fn overlapping_runs_are_skipped_via_the_lock() {
     let outcomes: Vec<_> = rows.iter().map(|r| r.2["outcome"].clone()).collect();
     assert_eq!(outcomes, [json!("skipped_locked"), json!("complete")]);
 }
+
+#[test]
+#[cfg(unix)]
+fn independent_launchd_alert_agent() {
+    let e = Env::new();
+    let run = |cmd: &str| {
+        e.run(&[
+            "--json",
+            "schedule",
+            cmd,
+            "--platform",
+            "launchd",
+            "--alerts",
+        ])
+    };
+    let p = json_of(&run("print"));
+    let text = p["data"]["files"][0]["text"].as_str().unwrap();
+    assert!(text.contains("<key>RunAtLoad</key><true/>"));
+    assert!(text.contains("<integer>21600</integer>"));
+    assert!(text.contains("/usr/bin/osascript"));
+    assert!(text.contains("item 1 of argv"));
+    assert!(!text.contains("pkgwatch.monitor"));
+    assert!(
+        e.run(&["schedule", "install", "--platform", "launchd"])
+            .status
+            .success()
+    );
+    let install = json_of(&run("install"));
+    assert!(
+        install["data"]["activate"][0]
+            .as_str()
+            .unwrap()
+            .contains("pkgwatch.node-alerts.plist")
+    );
+    assert_eq!(json_of(&run("status"))["data"]["installed"], true);
+    assert!(run("uninstall").status.success());
+    assert!(e.sched().join("pkgwatch.monitor.plist").is_file());
+    assert!(!e.sched().join("pkgwatch.node-alerts.plist").exists());
+    assert!(
+        !e.run(&["schedule", "print", "--platform", "systemd", "--alerts"])
+            .status
+            .success()
+    );
+}

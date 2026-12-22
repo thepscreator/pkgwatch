@@ -55,6 +55,8 @@ struct HookOut<'a> {
 
 #[derive(Serialize)]
 struct ScanData<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    runtimes: &'a Vec<super::runtimes::Install>,
     scan_id: i64,
     mode: &'static str,
     outcome: &'static str,
@@ -73,6 +75,11 @@ struct ScanData<'a> {
 }
 
 pub fn run(a: &ScanArgs, out: &Out) -> Result<u8> {
+    Ok(record(a, out)?.0)
+}
+
+/// Return the exact scan ID even if a manual scan finishes concurrently.
+pub(super) fn record(a: &ScanArgs, out: &Out) -> Result<(u8, i64, bool)> {
     let home = paths::home_dir()?;
     let ctx = HostContext::from_process(home.clone());
     let roots = if a.roots.is_empty() {
@@ -218,7 +225,18 @@ pub fn run(a: &ScanArgs, out: &Out) -> Result<u8> {
         })
         .collect();
 
-    let fail_findings = findings.iter().any(|f| f.tier.number() <= a.fail_tier);
+    let nodes = if a.no_globals {
+        super::runtimes::Report::default()
+    } else {
+        super::runtimes::inspect(&ctx, &store)?
+    };
+    warnings.extend(nodes.warnings.iter().cloned());
+    let mut runtime_hits = nodes.installations.iter().flat_map(|r| &r.findings);
+    for hit in runtime_hits.clone() {
+        *by_tier.entry(hit.tier.number().to_string()).or_default() += 1;
+    }
+    let fail_findings = runtime_hits.any(|h| h.tier.number() <= a.fail_tier)
+        || findings.iter().any(|f| f.tier.number() <= a.fail_tier);
     let (outcome, code) = if fail_findings {
         (
             if counts.unscanned > 0 {
@@ -250,6 +268,7 @@ pub fn run(a: &ScanArgs, out: &Out) -> Result<u8> {
     let has_malware = findings.iter().any(|f| f.tier == Tier::T0Malware);
     if out.json {
         let data = ScanData {
+            runtimes: &nodes.installations,
             scan_id,
             mode: mode_name,
             outcome,
@@ -271,6 +290,7 @@ pub fn run(a: &ScanArgs, out: &Out) -> Result<u8> {
         for w in &warnings {
             out.warn(w);
         }
+        super::runtimes::print(&nodes, out);
         let p = &summary.packages;
         out.line(&format!(
             "Scanned {} environments, {} packages ({} mode): {} clean, {} affected, {} unscanned, {} private (not sent), {} not assessable.",
@@ -339,7 +359,7 @@ pub fn run(a: &ScanArgs, out: &Out) -> Result<u8> {
             "Outcome: {outcome} (exit {code}). Nothing was modified."
         ));
     }
-    Ok(code)
+    Ok((code, scan_id, outcome == "complete"))
 }
 
 fn summary_hooks_text(envs: &[Environment]) -> Vec<String> {

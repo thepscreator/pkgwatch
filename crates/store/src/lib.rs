@@ -12,12 +12,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 use time::OffsetDateTime;
 
 pub use rusqlite;
+pub mod notifications;
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_snapshots.sql"),
     include_str!("../migrations/0003_registry.sql"),
     include_str!("../migrations/0004_proposals.sql"),
+    include_str!("../migrations/0005_runtime_alerts.sql"),
+    include_str!("../migrations/0006_notifications.sql"),
 ];
 /// Schema version this build migrates to.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -674,6 +677,74 @@ impl Store {
                 },
             )
             .optional()?)
+    }
+
+    // ───────── Node.js runtime feeds and alerts ─────────
+
+    /// Cache one successfully fetched runtime feed and record its sync time (one transaction).
+    pub fn put_runtime_feed(&mut self, feed: &str, json: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO runtime_feeds(feed, json) VALUES (?1, ?2)
+             ON CONFLICT(feed) DO UPDATE SET json = excluded.json",
+            params![feed, json],
+        )?;
+        set_sync(&tx, feed, None, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Retain the last good payload but invalidate its verdict until a successful refresh.
+    pub fn runtime_feed_failed(&self, feed: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sync_state SET detail='failed' WHERE feed=?1",
+            [feed],
+        )?;
+        Ok(())
+    }
+
+    pub fn runtime_feed(&self, feed: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT json FROM runtime_feeds WHERE feed = ?1",
+                [feed],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// `None`: never alerted. `Some(false)`: alerted before the fix was installable.
+    /// `Some(true)`: the user was also told that the fix is installable.
+    pub fn runtime_alert(&self, root: &str, version: &str, cve: &str) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT available_at IS NOT NULL FROM runtime_alerts
+                 WHERE root = ?1 AND version = ?2 AND cve = ?3",
+                params![root, version, cve],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Record an alert. `available` is sticky: it never goes back to "not installable yet".
+    pub fn record_runtime_alert(
+        &self,
+        root: &str,
+        version: &str,
+        cve: &str,
+        available: bool,
+    ) -> Result<()> {
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO runtime_alerts(root, version, cve, alerted_at, available_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(root, version, cve) DO UPDATE SET
+               available_at = COALESCE(available_at, excluded.available_at)",
+            params![root, version, cve, now, available.then_some(now)],
+        )?;
+        Ok(())
     }
 
     pub fn count(&self, table: &str) -> Result<i64> {

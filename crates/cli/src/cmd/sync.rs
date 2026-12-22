@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use pkgw_intel::feeds;
 use pkgw_intel::net::{Http, HttpConfig, NetCapability};
 use pkgw_intel::osv::bulk::{self, BulkLimits, EcosystemSync};
+use pkgw_intel::{feeds, runtime};
 use pkgw_model::Ecosystem;
 use pkgw_store::Store;
 use serde::Serialize;
@@ -21,7 +21,7 @@ struct FeedResult {
     osv: Option<EcosystemSync>,
 }
 
-pub fn run(a: &SyncArgs, out: &Out) -> Result<u8> {
+pub fn run(a: &SyncArgs, out: &Out, include_runtime: bool) -> Result<u8> {
     let mut store = Store::open(&paths::state_dir()?).context("opening state")?;
     // `sync-db` is always an online command (it has no --offline): this is its only network grant.
     let cap = NetCapability::grant_for_online_run();
@@ -36,7 +36,7 @@ pub fn run(a: &SyncArgs, out: &Out) -> Result<u8> {
     )?;
     let rt = super::runtime()?;
     let mut results = Vec::new();
-    if !a.epss_only && !a.osv_only {
+    if !a.runtime_only && !a.epss_only && !a.osv_only {
         let mut r = FeedResult {
             feed: "kev",
             ..Default::default()
@@ -50,7 +50,7 @@ pub fn run(a: &SyncArgs, out: &Out) -> Result<u8> {
         }
         results.push(r);
     }
-    if !a.kev_only && !a.osv_only {
+    if !a.runtime_only && !a.kev_only && !a.osv_only {
         let mut r = FeedResult {
             feed: "epss",
             ..Default::default()
@@ -65,7 +65,7 @@ pub fn run(a: &SyncArgs, out: &Out) -> Result<u8> {
         results.push(r);
     }
     let mut warnings = Vec::new();
-    if !a.kev_only && !a.epss_only {
+    if !a.runtime_only && !a.kev_only && !a.epss_only {
         let base = paths::osv_data_url();
         let limits = BulkLimits::default();
         for (eco, feed) in [(Ecosystem::Npm, "osv:npm"), (Ecosystem::PyPI, "osv:PyPI")] {
@@ -94,6 +94,32 @@ pub fn run(a: &SyncArgs, out: &Out) -> Result<u8> {
             results.push(r);
         }
     }
+    if include_runtime && !a.kev_only && !a.epss_only && !a.osv_only {
+        let db = rt
+            .block_on(runtime::fetch(&http))
+            .and_then(|d| Ok((d.advisories.len(), serde_json::to_string(&d)?)));
+        let brew = rt
+            .block_on(runtime::fetch_brew(&http))
+            .and_then(|d| Ok((d.len(), serde_json::to_string(&d)?)));
+        for (feed, result) in [(runtime::FEED, db), (runtime::BREW, brew)] {
+            let mut row = FeedResult {
+                feed,
+                ..Default::default()
+            };
+            match result {
+                Ok((count, json)) => {
+                    store.put_runtime_feed(feed, &json)?;
+                    row.ok = true;
+                    row.entries = count;
+                }
+                Err(e) => {
+                    store.runtime_feed_failed(feed)?;
+                    row.error = Some(format!("{e:#}"));
+                }
+            }
+            results.push(row);
+        }
+    }
     let failed = results.iter().any(|r| !r.ok);
     if out.json {
         out.emit_json("sync-db", &results, &warnings)?;
@@ -117,6 +143,9 @@ pub fn run(a: &SyncArgs, out: &Out) -> Result<u8> {
                         s.removed,
                         crate::output::safe(s.cursor.as_deref().unwrap_or("?"))
                     ))
+                }
+                None if r.version.is_none() => {
+                    out.line(&format!("{}: {} entries", r.feed, r.entries))
                 }
                 None => out.line(&format!(
                     "{}: {} entries (version {})",
